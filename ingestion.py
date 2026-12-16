@@ -1,14 +1,5 @@
-# -*- coding: utf-8 -*-
-"""
-Шаг 1: Ingestion и Parsing документов (Занятие №3)
-Проект: Лор-мастер по вселенной «Игры Престолов» / «Дома Дракона»
-
-Выбранная стратегия для baseline:
-- TXT / MD -> прямое чтение через pathlib
-- DOCX -> python-docx (последовательное извлечение абзацев и таблиц через iter_inner_content)
-- PDF -> PyMuPDF (с очисткой лишних разрывов строк внутри предложений)
-"""
-
+import hashlib
+import re
 from pathlib import Path
 import pandas as pd
 
@@ -25,8 +16,15 @@ except ImportError:
     pymupdf = None
 
 
-# Встроенный демо-текст из твоего документа "История Вестероса: От Завоевания Эйгона до Великих Войн",
-# чтобы проект гарантированно запускался в PyCharm даже без внешних файлов.
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
+
+
+def resolve_project_path(path_like: str | Path) -> Path:
+    p = Path(path_like)
+    if p.is_absolute():
+        return p
+    return PROJECT_ROOT / p
 FALLBACK_WESTEROS_TEXT = """История Вестероса: От Завоевания Эйгона до Великих Войн
 
 1. Введение: Предыстория Вестероса
@@ -63,7 +61,6 @@ FALLBACK_WESTEROS_TEXT = """История Вестероса: От Завоев
 
 
 def parse_docx_blocks(path: Path):
-    """Извлекает абзацы и таблицы из DOCX с сохранением порядка."""
     document = Document(path)
     blocks = []
     for item in document.iter_inner_content():
@@ -83,13 +80,25 @@ def parse_docx_blocks(path: Path):
     return blocks
 
 
+def normalize_text(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\xa0", " ").replace("\u200b", "").replace("\ufeff", "")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
+    text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def parse_txt_or_md(path: Path) -> dict:
+    raw = path.read_text(encoding="utf-8", errors="ignore")
+    clean = normalize_text(raw)
+    headings = len(re.findall(r"(?m)^#{1,4}\s+.+", clean))
     return {
         "source": path.name,
         "format": path.suffix.lower(),
         "parser": "pathlib",
-        "text": path.read_text(encoding="utf-8", errors="ignore"),
-        "metadata": {},
+        "text": clean,
+        "metadata": {"headings": headings},
         "blocks": []
     }
 
@@ -107,7 +116,7 @@ def parse_docx_simple(path: Path) -> dict:
         "source": path.name,
         "format": ".docx",
         "parser": "python-docx",
-        "text": "\n\n".join(parts),
+        "text": normalize_text("\n\n".join(parts)),
         "metadata": {"tables": sum(b["type"] == "table" for b in blocks)},
         "blocks": blocks
     }
@@ -121,7 +130,6 @@ def parse_pdf_pymupdf(path: Path) -> dict:
         pages.append(page.get_text("text", sort=True).strip())
         for block in page.get_text("blocks", sort=True):
             x0, y0, x1, y1, block_text, *_ = block
-            # Фикс из Занятия №3: убираем разрывы строк внутри абзацев PDF
             block_text = " ".join(block_text.strip().splitlines())
             if block_text:
                 blocks.append({
@@ -135,7 +143,7 @@ def parse_pdf_pymupdf(path: Path) -> dict:
         "source": path.name,
         "format": ".pdf",
         "parser": "pymupdf",
-        "text": "\n\n".join(pages),
+        "text": normalize_text("\n\n".join(pages)),
         "metadata": {"pages": len(document)},
         "blocks": blocks
     }
@@ -152,20 +160,24 @@ def parse_document(path: Path) -> dict:
     raise ValueError(f"Формат пока не поддерживается: {suffix}")
 
 
-def load_corpus(data_dir: str = "data") -> list[dict]:
-    """
-    Читает все поддерживаемые файлы из папки data_dir.
-    Если папка пуста или не существует, возвращает встроенный документ по истории Вестероса.
-    """
-    folder = Path(data_dir)
+def load_corpus(data_dir: str | Path = "data", deduplicate: bool = True) -> list[dict]:
+    folder = resolve_project_path(data_dir)
     parsed_documents = []
+    seen_hashes: set[str] = set()
 
     if folder.exists() and folder.is_dir():
-        # Приоритет отдаем .docx/.md/.txt (так как на Занятии 3 выяснили, что дубликат в PDF бьет строки)
-        for path in sorted(folder.iterdir()):
-            if path.is_file() and not path.name.startswith("."):
-                if path.suffix.lower() in {".txt", ".md", ".docx"}:
-                    parsed_documents.append(parse_document(path))
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
+                continue
+            doc = parse_document(path)
+            content_hash = hashlib.sha256(doc["text"].encode("utf-8")).hexdigest()[:12]
+            doc.setdefault("metadata", {})["hash"] = content_hash
+            if deduplicate and content_hash in seen_hashes:
+                continue
+            seen_hashes.add(content_hash)
+            parsed_documents.append(doc)
 
     if not parsed_documents:
         parsed_documents.append({
@@ -181,7 +193,6 @@ def load_corpus(data_dir: str = "data") -> list[dict]:
 
 
 def build_quality_report(documents: list[dict]) -> pd.DataFrame:
-    """Контроль качества парсинга до этапа чанкинга (Занятие №3)."""
     rows = []
     for doc in documents:
         text = doc.get("text", "")

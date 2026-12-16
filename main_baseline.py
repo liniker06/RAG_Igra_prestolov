@@ -1,146 +1,165 @@
 # -*- coding: utf-8 -*-
-"""
-ГЛАВНЫЙ ФАЙЛ ЗАПУСКА BASELINE-ПРОЕКТА (Занятия №2–6)
-Тема проекта: Лор-мастер по вселенной «Игры Престолов» и/или «Дома Дракона»
-
-Запуск в PyCharm:
-1. Установите зависимости в терминале PyCharm:
-   pip install sentence-transformers faiss-cpu qdrant-client python-docx pymupdf pandas numpy
-2. Запустите этот файл (main_baseline.py).
-   Он последовательно выполнит все этапы пайплайна и выведет готовые таблицы и метрики для показа преподавателю на созвоне.
-"""
-
+import sys
+import time
+import numpy as np
 import pandas as pd
-from ingestion import load_corpus, build_quality_report
-from chunking import build_final_chunks, compare_chunking_strategies
-from embeddings import EmbeddingLayer, benchmark_embedding_models
-from retrieval import LoreRetriever
 
-pd.set_option("display.max_colwidth", 110)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from ingestion import load_corpus, build_quality_report
+from chunking import build_final_chunks
+from embeddings import EmbeddingLayer
+from retrieval import LoreRetriever
+from context_builder import build_neighbor_index, make_context
+from generation import count_qwen_tokens
+
+pd.set_option("display.max_colwidth", 100)
 pd.set_option("display.width", 1000)
 
-
-# Эталонный набор тестовых вопросов по нашему корпусу Вестероса (Answerable)
 EVALUATION_SET = [
-    {
-        "question": "Как появились Первые Люди, и как они связались с Детьми Леса?",
-        "evidence": "Договора на Острове Ликов"
-    },
-    {
-        "question": "Каких трех драконов использовали Эйгон и его сестры при Завоевании?",
-        "evidence": "Балерион"
-    },
-    {
-        "question": "Почему началось Восстание Роберта и кто убил принца Рейгара?",
-        "evidence": "Трезубец"
-    },
-    {
-        "question": "Какие тайные договоренности стояли за Красной Свадьбой помимо мести Робу Старку?",
-        "evidence": "Тайвина Ланнистера"
-    },
-    {
-        "question": "Кто стоял за отравлением короля Джоффри на Пурпурной Свадьбе?",
-        "evidence": "Петира Бейлиша"
-    },
-    {
-        "question": "Кто уничтожил Короля Ночи в битве за Винтерфелл?",
-        "evidence": "Арья Старк"
-    }
+    {"question": "Как появились Первые Люди и чем закончилась их война с Детьми Леса?", "evidence": "острове ликов"},
+    {"question": "Каких трёх драконов использовали Эйгон и его сестры при Завоевании?", "evidence": "балерион"},
+    {"question": "Почему началось Восстание Роберта и кто убил принца Рейгара?", "evidence": "трезубец"},
+    {"question": "Кто стоял за отравлением короля Джоффри на Пурпурной Свадьбе?", "evidence": "оленны тирелл"},
+    {"question": "Как звали меч, который Джон Сноу подарил Арье, и как звали её лютоволчицу?", "evidence": "нимерия"},
+    {"question": "Где Арья Старк проходила обучение на Безликого?", "evidence": "браавосе"},
+    {"question": "Что лесная ведьма Мэгги предсказала юной Серсее про её детей?", "evidence": "золотые саваны"},
+    {"question": "Кто была первой женой Тириона Ланнистера, на которой он тайно женился в 16 лет?", "evidence": "тиш"},
+    {"question": "Какой должностью Тайвин назначил руководить повзрослевшего Тириона в Утёсе Кастерли?", "evidence": "канализац"},
+    {"question": "Кто был режиссёром эпизода Battle of the Bastards и сколько зрителей его посмотрели?", "evidence": "sapochnik"},
+    {"question": "Как назывался древний фамильный меч дома Старков из валирийской стали и каков их девиз?", "evidence": "зима близко"},
+    {"question": "Какой официальный девиз дома Ланнистеров и кто считается их легендарным основателем?", "evidence": "услышь мой рёв"},
+    {"question": "Кто предвидел Рок Валирии во сне и убедил семью Таргариенов перебраться на Драконий Камень?", "evidence": "дейнис сновидица"},
+    {"question": "Каков девиз дома Грейджоев и как называется их родовой замок на Железных островах?", "evidence": "мы не сеем"},
+    {"question": "Каким по счёту лордом-командующим Ночного дозора был Джон Сноу и где он родился?", "evidence": "998-й"},
 ]
 
-# Вопросы, ответа на которые в стартовом документе нет (No-answer вопросы для калибровки Threshold на Занятии №6)
 NO_ANSWER_QUESTIONS = [
-    "Какую роль Железный банк Браавоса сыграл в финансовом крахе дома Ланнистеров?",
-    "Какова была истинная роль Трехглазого Ворона и почему у Брана была предрасположенность?",
+    "Какой официальный девиз у дома Мартеллов из Дорна?",
+    "Сколько сезонов длилась зима после Первой Длинной Ночи?",
     "Кто выиграл чемпионат мира по футболу в Королевской Гавани?",
-    "Какой курс биткоина в Староместе?"
+    "Какой курс биткоина в Староместе?",
 ]
+
+
+def first_hit_rank(df: pd.DataFrame, evidence: str) -> int | None:
+    if df.empty:
+        return None
+    ev = evidence.lower()
+    for _, row in df.iterrows():
+        if ev in str(row["text"]).lower():
+            return int(row["rank"])
+    return None
 
 
 def main():
     print("=" * 100)
-    print("ШАГ 1. INGESTION И PARSING ДОКУМЕНТОВ (ЗАНЯТИЕ №3)")
+    print("ШАГ 1. INGESTION И PARSING ДОКУМЕНТОВ")
     print("=" * 100)
     parsed_docs = load_corpus("data")
     quality_df = build_quality_report(parsed_docs)
     print(quality_df.to_string(index=False))
 
     print("\n" + "=" * 100)
-    print("ШАГ 2. ЧАНКИНГ И ВЫБОР СТРАТЕГИИ (ЗАНЯТИЕ №4)")
+    print("ШАГ 2. CHUNKING И ЭМБЕДДИНГИ")
     print("=" * 100)
-    chunk_comparison_df = compare_chunking_strategies(parsed_docs)
-    print("Сравнение стратегий чанкинга на корпусе Вестероса:")
-    print(chunk_comparison_df.to_string(index=False))
-
     final_chunks = build_final_chunks(parsed_docs, chunk_size=65, chunk_overlap=15)
-    print(f"\nСформировано final_chunks: {len(final_chunks)}")
-    for ch in final_chunks[:3]:
-        print(f"  [{ch['chunk_id']}] ({ch['canon']}) -> {ch['text'][:120]}...")
+    word_counts = [len(c["text"].split()) for c in final_chunks]
+    print(
+        f"Сформировано final_chunks: {len(final_chunks)} | "
+        f"avg_words={np.mean(word_counts):.1f} | max_words={max(word_counts)}"
+    )
+    print("Распределение по файлам:", pd.Series([c["source"] for c in final_chunks]).value_counts().to_dict())
+    print("Распределение по канону:", pd.Series([c["canon"] for c in final_chunks]).value_counts().to_dict())
 
-    print("\n" + "=" * 100)
-    print("ШАГ 3. ЭМБЕДДИНГИ И СРАВНЕНИЕ МОДЕЛЕЙ (ЗАНЯТИЕ №5)")
-    print("=" * 100)
-    # По умолчанию инициализируем выбранную модель (при желании на созвоне можно раскомментировать полный бенчмарк 3 моделей)
-    selected_model_label = "multilingual-e5-small (Selected)"
-    print(f"Загрузка выбранной модели эмбеддингов: {selected_model_label}...")
-    embedding_layer = EmbeddingLayer(selected_model_label)
-    print(f"Размерность вектора: {embedding_layer.dimension} | Лимит токенов: {embedding_layer.max_seq_length}")
+    embedding_layer = EmbeddingLayer("multilingual-e5-small (Selected)")
+    retriever = LoreRetriever(final_chunks, embedding_layer, storage_path="qdrant_storage")
 
-    print("\n" + "=" * 100)
-    print("ШАГ 4. ВЕКТОРНЫЙ ПОИСК, QDRANT, ФИЛЬТРЫ И THRESHOLD (ЗАНЯТИЕ №6)")
-    print("=" * 100)
-    retriever = LoreRetriever(final_chunks, embedding_layer)
+    try:
+        print("\n" + "=" * 100)
+        print("ШАГ 3. СРАВНЕНИЕ RETRIEVAL: DENSE vs BM25 vs HYBRID vs HYBRID+RERANK")
+        print("=" * 100)
+        methods = [
+            ("Dense (Qdrant)", {"method": "dense", "use_rerank": False}),
+            ("BM25 (pymorphy3)", {"method": "bm25", "use_rerank": False}),
+            ("Hybrid (RRF)", {"method": "hybrid", "use_rerank": False}),
+            ("Hybrid + Rerank", {"method": "hybrid", "use_rerank": True, "candidate_k": 8}),
+        ]
 
-    # 1. Сравнение NumPy vs FAISS vs Qdrant
-    sample_q = "Как появились Первые Люди, и как они связались с Детьми Леса?"
-    print(f"\nПроверка эквивалентности поиска по запросу: '{sample_q}'")
-    print("--- Qdrant retrieve (top-2) ---")
-    print(retriever.retrieve(sample_q, k=2)[["rank", "score", "chunk_id", "section", "canon"]].to_string(index=False))
+        summary_rows = []
+        for label, params in methods:
+            ranks, latencies = [], []
+            for item in EVALUATION_SET:
+                t0 = time.perf_counter()
+                res = retriever.retrieve(item["question"], k=5, **params)
+                latencies.append((time.perf_counter() - t0) * 1000)
+                ranks.append(first_hit_rank(res, item["evidence"]))
 
-    # 2. Демонстрация полезного фильтра по метаданным (Книжный канон vs Сериал)
-    canon_q = "Как люди сражались с Белыми Ходоками на Севере?"
-    print(f"\nДемонстрация фильтра метаданных по запросу: '{canon_q}'")
-    print("-> Без фильтра (попадает сериальный канон с Королем Ночи и Арьей):")
-    print(retriever.retrieve(canon_q, k=2)[["rank", "score", "chunk_id", "canon", "section"]].to_string(index=False))
+            n = len(ranks)
+            summary_rows.append({
+                "Метод": label,
+                "Hit@1": round(sum(r == 1 for r in ranks) / n, 4),
+                "Hit@3": round(sum(r is not None and r <= 3 for r in ranks) / n, 4),
+                "MRR@5": round(sum(1.0 / r for r in ranks if r is not None and r <= 5) / n, 4),
+                "Медиана мс": round(float(np.median(latencies)), 1),
+            })
 
-    print("-> С фильтром filters={'canon': 'book_and_show'} (остается только канон книг и Первая Длинная Ночь):")
-    print(retriever.retrieve(canon_q, k=2, filters={"canon": "book_and_show"})[["rank", "score", "chunk_id", "canon", "section"]].to_string(index=False))
+        print(pd.DataFrame(summary_rows).to_string(index=False))
 
-    # 3. Оценка Hit@k для подбора оптимального k
-    print("\nПодбор параметра k (метрика Hit@k на тестовом наборе):")
-    k_rows = []
-    for k_val in [1, 2, 3, 5]:
-        hits = []
-        for item in EVALUATION_SET:
-            res = retriever.retrieve(item["question"], k=k_val)
-            combined_text = " ".join(res["text"].tolist()).lower()
-            hits.append(int(item["evidence"].lower() in combined_text))
-        k_rows.append({"k": k_val, "Hit@k": round(sum(hits) / len(hits), 2)})
-    print(pd.DataFrame(k_rows).to_string(index=False))
+        print("\n" + "=" * 100)
+        print("ШАГ 4. ФИЛЬТРЫ МЕТАДАННЫХ И КАЛИБРОВКА SCORE_THRESHOLD")
+        print("=" * 100)
+        filter_q = "Что произошло с Нимерией по дороге в столицу?"
+        filtered = retriever.retrieve(filter_q, k=2, method="hybrid", filters={"source": "Арья Старк.md"}, use_rerank=False)
+        print(f"Фильтр source='Арья Старк.md' для вопроса '{filter_q}':")
+        print(filtered[["rank", "score", "chunk_id", "source", "section"]].to_string(index=False))
 
-    # 4. Калибровка score_threshold (Answerable vs No-Answer)
-    print("\nРаспределение top-1 score для калибровки порога отсечения (score_threshold):")
-    thresh_rows = []
-    for item in EVALUATION_SET:
-        res = retriever.retrieve(item["question"], k=1)
-        thresh_rows.append({
-            "group": "answerable",
-            "question": item["question"],
-            "top1_score": round(float(res.iloc[0]["score"]), 3)
-        })
-    for q in NO_ANSWER_QUESTIONS:
-        res = retriever.retrieve(q, k=1)
-        thresh_rows.append({
-            "group": "no_answer",
-            "question": q,
-            "top1_score": round(float(res.iloc[0]["score"]), 3)
-        })
-    score_df = pd.DataFrame(thresh_rows).sort_values("top1_score", ascending=False)
-    print(score_df.to_string(index=False))
+        ans_top1 = [float(retriever.retrieve(it["question"], k=1, method="dense").iloc[0]["score"]) for it in EVALUATION_SET]
+        no_top1 = [float(retriever.retrieve(q, k=1, method="dense").iloc[0]["score"]) for q in NO_ANSWER_QUESTIONS]
+        print(f"\nDense top-1 score (answerable, n={len(ans_top1)}): min={min(ans_top1):.4f}, max={max(ans_top1):.4f}, mean={np.mean(ans_top1):.4f}")
+        print(f"Dense top-1 score (no_answer,  n={len(no_top1)}):  min={min(no_top1):.4f}, max={max(no_top1):.4f}, mean={np.mean(no_top1):.4f}")
 
-    print("\n" + "=" * 100)
-    print("BASELINE ПАЙПЛАЙН УСПЕШНО ВЫПОЛНЕН И ГОТОВ К ЗАЩИТЕ!")
-    print("=" * 100)
+        th_rows = []
+        for th in (0.78, 0.80, 0.82, 0.84, 0.845, 0.85):
+            fr = sum(s < th for s in ans_top1)
+            fa = sum(s >= th for s in no_top1)
+            th_rows.append({"threshold": th, "false_reject": fr, "false_accept": fa, "total_errors": fr + fa})
+        print(pd.DataFrame(th_rows).to_string(index=False))
+
+        print("\n" + "=" * 100)
+        print("ШАГ 5. CONTEXT CONSTRUCTION: A vs B vs C vs C_bi vs C_next2")
+        print("=" * 100)
+        neighbor_index = build_neighbor_index(final_chunks)
+        ctx_q = EVALUATION_SET[4]["question"]
+        cands = retriever.retrieve(ctx_q, k=6, method="hybrid", candidate_k=8, use_rerank=True).to_dict(orient="records")
+
+        cands_with_dup = [cands[0], {**cands[0], "chunk_id": "dup_copy"}] + cands[1:]
+        ctx_rows = []
+        for mode in ("A", "B", "C", "C_bi", "C_next2"):
+            pkg = make_context(
+                cands_with_dup,
+                mode=mode,
+                top_n=3,
+                budget=750,
+                count_fn=count_qwen_tokens,
+                neighbors=neighbor_index,
+            )
+            ctx_rows.append({
+                "Режим": mode,
+                "Чанки в контексте": [c["chunk_id"] for c in pkg["selected"]],
+                "Токены Qwen": f"{pkg['used']}/{pkg['budget']}",
+                "Удалено дублей": pkg["removed_duplicates"],
+                "Не вошли (бюджет)": pkg["dropped"],
+            })
+        print(f"Проверка упаковки контекста на вопросе: '{ctx_q}'")
+        print(pd.DataFrame(ctx_rows).to_string(index=False))
+
+        print("\n" + "=" * 100)
+        print("ВСЕ ЭТАПЫ ПАЙПЛАЙНА УСПЕШНО ПРОЙДЕНЫ!")
+        print("=" * 100)
+    finally:
+        retriever.close()
 
 
 if __name__ == "__main__":

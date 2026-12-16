@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""
-Шаг 3: Эмбеддинги и выбор модели (Занятие №5)
-Проект: Лор-мастер по вселенной «Игры Престолов» / «Дома Дракона»
-
-Результаты сравнения 3 моделей на Занятии №5:
-1. sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (dim=384, max_seq_length=128) — базовая модель из RAG v0.
-2. sentence-transformers/distiluse-base-multilingual-cased-v2 (dim=512, max_seq_length=128) — выше размерность, но маленький лимит токенов.
-3. intfloat/multilingual-e5-small (dim=384, max_seq_length=512, префиксы 'query: ' и 'passage: ') —
-   лучший выбор для длинных лор-чанков и мультиязычных источников (7kingdoms.ru + awoiaf.westeros.org).
-"""
-
 import time
 import numpy as np
 import pandas as pd
@@ -38,8 +26,6 @@ MODEL_CONFIGS = {
 
 
 class EmbeddingLayer:
-    """Единый интерфейс кодирования документов и запросов с поддержкой префиксов."""
-
     def __init__(self, config_key: str = "multilingual-e5-small (Selected)"):
         if config_key not in MODEL_CONFIGS:
             config_key = "MiniLM-multilingual (RAG v0)"
@@ -50,7 +36,8 @@ class EmbeddingLayer:
         self.document_prefix = self.config["document_prefix"]
 
         self.model = SentenceTransformer(self.model_name, device=DEVICE)
-        self.dimension = self.model.get_sentence_embedding_dimension()
+        dim_fn = getattr(self.model, "get_embedding_dimension", self.model.get_sentence_embedding_dimension)
+        self.dimension = dim_fn()
         self.max_seq_length = self.model.max_seq_length
 
     def encode_documents(self, texts: list[str]) -> np.ndarray:
@@ -71,10 +58,6 @@ class EmbeddingLayer:
 
 
 def benchmark_embedding_models(chunks: list[dict], evaluation_set: list[dict]) -> pd.DataFrame:
-    """
-    Прогоняет одинаковый retrieval-эксперимент (Занятие №5) для сравнения моделей
-    по метрикам Hit@1, Hit@3, времени кодирования и размерности.
-    """
     texts = [c["text"] for c in chunks]
     stats_rows = []
 
